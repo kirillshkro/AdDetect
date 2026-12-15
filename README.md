@@ -9,5 +9,6 @@ ad_detect.py — определяет видео YouTube-канала, соде�
 Примеры:
 ```bash
     python3 ad_detect.py UCxxxxxxxxxxxxxxxxxxxxxx
-    python3 ad_detect.py https://www.youtube.com/@YourChannel --pages 3
+    python3 ad_detect.py https://www.youtube.com/@YourChannel --videos 3
+    python3 ad_detect.py https://www.youtube.com/@YourChannel --videos all
 ```
