@@ -11,7 +11,8 @@ ad_detect.py — определяет видео YouTube-канала, соде�
 
 Примеры:
     python3 ad_detect.py UCxxxxxxxxxxxxxxxxxxxxxx
-    python3 ad_detect.py https://www.youtube.com/@YourChannel --pages 3
+    python3 ad_detect.py https://www.youtube.com/@YourChannel --videos 3
+    python3 ad_detect.py https://www.youtube.com/@YourChannel --videos all
 
 Скрипт работает только стандартной библиотекой Python; для обхода сети
 используется встроенный SOCKS5-клиент.
@@ -360,8 +361,9 @@ def main():
     )
     ap.add_argument("channel", help="идентификатор канала (UC...) или его URL")
     ap.add_argument(
-        "-p", "--pages", type=int, default=1,
-        help="сколько страниц вкладки «Видео» загружать (по умолчанию 1, ~30 видео)",
+        "-v", "--videos", default="1",
+        help="сколько страниц вкладки «Видео» загружать (целое число) или 'all' — "
+             "все видео канала (по умолчанию 1, ~30 видео)",
     )
     ap.add_argument(
         "-n", "--max-videos", type=int, default=None,
@@ -385,8 +387,15 @@ def main():
     )
     args = ap.parse_args()
 
-    if args.pages < 1:
-        raise SystemExit("Ошибка: --pages должно быть >= 1")
+    if args.videos == "all":
+        pages = None  # все видео канала
+    else:
+        try:
+            pages = int(args.videos)
+        except ValueError:
+            raise SystemExit("Ошибка: --videos должно быть целым числом или 'all'")
+        if pages < 1:
+            raise SystemExit("Ошибка: --videos должно быть >= 1")
 
     categories = [c.strip() for c in args.categories.split(",") if c.strip()]
     client = HttpClient(args.proxy)
@@ -400,7 +409,10 @@ def main():
     next_token = None
     channel_name = ""
 
-    for page in range(1, args.pages + 1):
+    page = 1
+    while True:
+        if pages is not None and page > pages:
+            break
         payload = {
             "context": {
                 "client": {
@@ -449,6 +461,7 @@ def main():
         next_token = find_next_token(data)
         print(f"Страница {page}: найдено видео на странице: {len(page_vids)} "
               f"(всего: {len(videos)})")
+        page += 1
 
     if not videos:
         raise SystemExit("Ошибка: список видео канала пуст")
