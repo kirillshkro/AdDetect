@@ -10,8 +10,8 @@ ad_detect.py — определяет видео YouTube-канала, соде�
 в виде списка URL видео, содержащих рекламные сегменты.
 
 Примеры:
-    python3 ad_detect.py UCXuqSBlHAE6Xw-yeJA0Tunw
-    python3 ad_detect.py https://www.youtube.com/@LinusTechTips --pages 3
+    python3 ad_detect.py UCxxxxxxxxxxxxxxxxxxxxxx
+    python3 ad_detect.py https://www.youtube.com/@YourChannel --pages 3
 
 Скрипт работает только стандартной библиотекой Python; для обхода сети
 используется встроенный SOCKS5-клиент.
@@ -343,7 +343,7 @@ def fmt_time(seconds) -> str:
         s = int(seconds)
     except (TypeError, ValueError):
         return "?"
-    return f"{s // 60}:{s % 60:02d}"
+    return f"{s // 3600:02d}:{(s // 60) % 60:02d}:{s % 60:02d}"
 
 
 def sanitize_filename(name: str) -> str:
@@ -488,7 +488,9 @@ def main():
         segs = []
         for seg in segments:
             if seg.get("segment") and len(seg["segment"]) == 2:
-                segs.append(f"{fmt_time(seg['segment'][0])}–{fmt_time(seg['segment'][1])}")
+                segs.append(
+                    f"start:{fmt_time(seg['segment'][0])} - end:{fmt_time(seg['segment'][1])}"
+                )
         line = f"{i}. https://www.youtube.com/watch?v={vid}"
         if title:
             line += f" — {title}"
