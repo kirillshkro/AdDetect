@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ad_detect.py — определяет видео YouTube-канала, содержащие рекламные блоки,
+используя API проекта SponsorBlock.
+
+Скрипт принимает идентификатор канала (UC...) или его URL, получает список
+видео канала и проверяет каждое видео через SponsorBlock API
+(https://sponsor.ajay.app). Результат сохраняется в файл «<Название канала>.md»
+в виде списка URL видео, содержащих рекламные сегменты.
+
+Примеры:
+    python3 ad_detect.py UCXuqSBlHAE6Xw-yeJA0Tunw
+    python3 ad_detect.py https://www.youtube.com/@LinusTechTips --pages 3
+
+Скрипт работает только стандартной библиотекой Python; для обхода сети
+используется встроенный SOCKS5-клиент.
+"""
+
+import argparse
+import http.client
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+import time
+import urllib.parse
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Настройки
+# ---------------------------------------------------------------------------
+SPONSORBLOCK_HOST = "sponsor.ajay.app"
+YOUTUBE_HOST = "www.youtube.com"
+BROWSE_URL = "/youtubei/v1/browse"
+# protobuf-кодированные параметры вкладки «Видео» канала
+VIDEOS_TAB_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+TIMEOUT = 30
+DEFAULT_PROXY = os.environ.get("SOCKS5_PROXY", "socks5://127.0.0.1:20170")
+
+
+# ---------------------------------------------------------------------------
+# SOCKS5-клиент (только стандартная библиотека)
+# ---------------------------------------------------------------------------
+class Socks5Client:
+    """Минимальный клиент SOCKS5 для пробросов HTTPS-соединений."""
+
+    def __init__(self, proxy_url: str, timeout: float = TIMEOUT):
+        url = proxy_url.replace("socks5://", "").replace("socks5:", "")
+        if "@" in url:
+            url = url.split("@", 1)[1]
+        host, _, port = url.rpartition(":")
+        if not host or not port:
+            raise ValueError(f"Неверный адрес SOCKS5-прокси: {proxy_url!r}")
+        self.host = host
+        self.port = int(port)
+        self.timeout = timeout
+
+    @staticmethod
+    def _recv(sock: socket.socket, n: int) -> bytes:
+        data = b""
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            if not chunk:
+                raise ConnectionError("Соединение с прокси закрыто")
+            data += chunk
+        return data
+
+    def connect(self, host: str, port: int) -> socket.socket:
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        try:
+            # Приветствие: SOCKS5, один метод — NO_AUTH
+            sock.sendall(b"\x05\x01\x00")
+            resp = self._recv(sock, 2)
+            if resp[0] != 0x05 or resp[1] != 0x00:
+                raise ConnectionError(f"Ошибка аутентификации SOCKS5: {resp!r}")
+            # Запрос соединения: ATYP=3 (доменное имя)
+            name = host.encode("utf-8")
+            req = b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", port)
+            sock.sendall(req)
+            resp = self._recv(sock, 4)
+            if resp[0] != 0x05 or resp[1] != 0x00:
+                raise ConnectionError(f"Отказ SOCKS5: {resp!r}")
+            atyp = resp[3]
+            if atyp == 1:
+                self._recv(sock, 4)
+            elif atyp == 3:
+                self._recv(sock, 1 + self._recv(sock, 1)[0])
+            elif atyp == 4:
+                self._recv(sock, 16)
+            self._recv(sock, 2)  # порт
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
+    def tls_connect(self, host: str, port: int) -> socket.socket:
+        sock = self.connect(host, port)
+        ctx = ssl.create_default_context()
+        return ctx.wrap_socket(sock, server_hostname=host)
+
+
+# ---------------------------------------------------------------------------
+# HTTP-клиент поверх SOCKS5
+# ---------------------------------------------------------------------------
+class HttpClient:
+    def __init__(self, proxy_url: str | None):
+        self.proxy = None
+        self.timeout = TIMEOUT
+        if proxy_url and proxy_url.lower() != "none":
+            self.proxy = Socks5Client(proxy_url)
+
+    def _socket_for(self, host: str, port: int) -> socket.socket:
+        if self.proxy:
+            return self.proxy.tls_connect(host, port)
+        raw = socket.create_connection((host, port), timeout=self.timeout)
+        return ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+
+    def request(self, method: str, url: str, payload=None, retries: int = 3):
+        """Выполняет HTTP(S)-запрос (с переписыванием редиректов). Возвращает (status, body_bytes)."""
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        if body:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body))
+
+        last_err = None
+        for attempt in range(retries):
+            try:
+                return self._send_once(method, url, body, headers)
+            except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+                last_err = e
+                if attempt < retries - 1:
+                    time.sleep(1 + attempt)
+        raise RuntimeError(f"Не удалось выполнить запрос {url}: {last_err}")
+
+    def _send_once(self, method: str, url: str, body: bytes, headers: dict):
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname
+        port = parsed.port or 443
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        # следим за редиректами (до 5 раз)
+        for _ in range(5):
+            sock = self._socket_for(host, port)
+            conn = http.client.HTTPConnection(host, port=port, timeout=self.timeout)
+            conn.sock = sock
+            conn.request(method, path, body=body, headers=dict(headers))
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+            if resp.status not in (301, 302, 303, 307, 308):
+                return resp.status, data
+            location = resp.getheader("Location")
+            if not location:
+                return resp.status, data
+            if location.startswith("//"):
+                location = "https://" + location[2:]
+            elif not location.startswith("http"):
+                p = urllib.parse.urlparse(url)
+                location = f"{p.scheme}://{p.netloc}{location}"
+            url = location
+            if resp.status in (301, 302, 303):
+                method = "GET"
+                body = None
+                headers = {
+                    k: v for k, v in headers.items() if k not in ("Content-Type", "Content-Length")
+                }
+            parsed = urllib.parse.urlparse(url)
+            host = parsed.hostname
+            port = parsed.port or 443
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+        raise RuntimeError(f"Слишком много редиректов для {url}")
+
+    def get(self, url: str, retries: int = 3):
+        return self.request("GET", url, None, retries=retries)
+
+    def post_json(self, url: str, payload, retries: int = 3):
+        return self.request("POST", url, payload, retries=retries)
+
+
+# ---------------------------------------------------------------------------
+# Извлечение данных из ответов Innertube (API YouTube)
+# ---------------------------------------------------------------------------
+def extract_videos(node):
+    """Рекursively извлекает пары (video_id, title) из ответа Innertube.
+
+    Поддерживает и новый формат (lockupViewModel), и старый (videoRenderer).
+    """
+    videos = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            lv = o.get("lockupViewModel")
+            if isinstance(lv, dict) and lv.get("contentId"):
+                title = ""
+                md = lv.get("metadata") or {}
+                t = (md.get("lockupMetadataViewModel") or {}).get("title") or {}
+                if isinstance(t, dict):
+                    title = t.get("content") or ""
+                videos.append((lv["contentId"], title))
+            vr = o.get("videoRenderer")
+            if isinstance(vr, dict) and vr.get("videoId"):
+                title = (vr.get("title") or {}).get("content") or ""
+                videos.append((vr["videoId"], title))
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(node)
+    return videos
+
+
+def find_next_token(node):
+    """Находит токен продолжения (для следующей страницы) в ответе Innertube."""
+
+    def walk(o):
+        if isinstance(o, dict):
+            tok = (
+                (o.get("continuationItemRenderer") or {})
+                .get("continuationEndpoint", {})
+                .get("continuationCommand", {})
+                .get("token")
+            )
+            if tok:
+                return tok
+            for v in o.values():
+                r = walk(v)
+                if r:
+                    return r
+        elif isinstance(o, list):
+            for v in o:
+                r = walk(v)
+                if r:
+                    return r
+        return None
+
+    return walk(node)
+
+
+def page_videos(data: dict):
+    """Возвращает список (video_id, title) для одной страницы видео канала."""
+    # Продолжения страниц: appendContinuationItemsAction
+    if "onResponseReceivedActions" in data:
+        for action in data["onResponseReceivedActions"]:
+            items = (action.get("appendContinuationItemsAction") or {}).get(
+                "continuationItems"
+            )
+            if items:
+                return extract_videos(items)
+        return []
+    # Первая страница: вкладка «Видео» канала
+    bc = (data.get("contents") or {}).get("twoColumnBrowseResultsRenderer") or {}
+    for tab in bc.get("tabs", []):
+        tr = tab.get("tabRenderer") or {}
+        if tr.get("title") == "Videos" and tr.get("content"):
+            return extract_videos(tr["content"])
+    # Запасной вариант: ищем везде в содержимом страницы
+    return extract_videos(bc)
+
+
+# ---------------------------------------------------------------------------
+# Определение идентификатора канала
+# ---------------------------------------------------------------------------
+def resolve_channel_id(client: HttpClient, user_input: str) -> str:
+    """Принимает UC-идентификатор или URL канала и возвращает UC-идентификатор."""
+    user_input = user_input.strip()
+
+    # Чистый UC-идентификатор
+    m = re.fullmatch(r"UC[A-Za-z0-9_-]{22}", user_input)
+    if m:
+        return m.group(0)
+
+    # URL вида https://www.youtube.com/channel/UC...
+    m = re.search(r"youtube\.com/channel/(UC[A-Za-z0-9_-]{22})", user_input)
+    if m:
+        return m.group(1)
+
+    # URL с хендлом (@...) или /c/Name — решаем через страницу канала
+    m = re.search(r"youtube\.com/@([A-Za-z0-9_.]+)", user_input)
+    if m:
+        page_url = f"https://{YOUTUBE_HOST}/@{m.group(1)}"
+    else:
+        m = re.search(r"youtube\.com/c/([^/?#]+)", user_input)
+        if m:
+            page_url = f"https://{YOUTUBE_HOST}/c/{m.group(1)}"
+        else:
+            raise SystemExit(f"Ошибка: не удалось определить канал из {user_input!r}")
+
+    status, data = client.get(page_url)
+    if status != 200:
+        raise SystemExit(f"Ошибка: не удалось загрузить страницу канала (HTTP {status})")
+    html = data.decode("utf-8", "replace")
+
+    m = re.search(r"var ytInitialData = ({.*?});\s*\n", html, re.S) or re.search(
+        r"ytInitialData = ({.*?});", html
+    )
+    if not m:
+        raise SystemExit("Ошибка: на странице канала нет ytInitialData (возможно, страница заблокирована)")
+    page_data = json.loads(m.group(1))
+    channel_url = (
+        (page_data.get("metadata") or {}).get("channelMetadataRenderer", {}).get("channelUrl") or ""
+    )
+    m = re.search(r"channel/(UC[A-Za-z0-9_-]{22})", channel_url)
+    if not m:
+        raise SystemExit("Ошибка: не удалось найти идентификатор канала на странице канала")
+    return m.group(1)
+
+
+# ---------------------------------------------------------------------------
+# SponsorBlock API
+# ---------------------------------------------------------------------------
+def check_sponsor(client: HttpClient, video_id: str, categories: list[str]):
+    """Возвращает список сегментов (dict) или None, если рекламных блоков нет."""
+    url = (
+        f"https://{SPONSORBLOCK_HOST}/api/skipSegments"
+        f"?videoID={video_id}&categories={urllib.parse.quote(json.dumps(categories))}"
+    )
+    status, data = client.get(url)
+    if status == 200:
+        return json.loads(data.decode("utf-8"))
+    if status == 404:
+        return None
+    raise RuntimeError(f"SponsorBlock вернул HTTP {status} для видео {video_id}")
+
+
+# ---------------------------------------------------------------------------
+# Форматирование
+# ---------------------------------------------------------------------------
+def fmt_time(seconds) -> str:
+    try:
+        s = int(seconds)
+    except (TypeError, ValueError):
+        return "?"
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def sanitize_filename(name: str) -> str:
+    name = re.sub(r'[\\/:*?"<>|\n\r]', "_", name).strip()
+    return name or "channel"
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(
+        description="Находит видео YouTube-канала, содержащие рекламные блоки (SponsorBlock API)."
+    )
+    ap.add_argument("channel", help="идентификатор канала (UC...) или его URL")
+    ap.add_argument(
+        "-p", "--pages", type=int, default=1,
+        help="сколько страниц вкладки «Видео» загружать (по умолчанию 1, ~30 видео)",
+    )
+    ap.add_argument(
+        "-n", "--max-videos", type=int, default=None,
+        help="максимальное количество видео для проверки (по умолчанию все загруженные)",
+    )
+    ap.add_argument(
+        "--sleep", type=float, default=0.2,
+        help="пауза между запросами к SponsorBlock в секундах (по умолчанию 0.2)",
+    )
+    ap.add_argument(
+        "--proxy", default=DEFAULT_PROXY,
+        help=f"SOCKS5-прокси (по умолчанию {DEFAULT_PROXY} или env SOCKS5_PROXY), 'none' — без прокси",
+    )
+    ap.add_argument(
+        "-o", "--output", default=".",
+        help="каталог для сохранения результата (по умолчанию текущий каталог)",
+    )
+    ap.add_argument(
+        "--categories", default="sponsor",
+        help="комма-список категорий SponsorBlock для проверки (по умолчанию sponsor — рекламные блоки)",
+    )
+    args = ap.parse_args()
+
+    if args.pages < 1:
+        raise SystemExit("Ошибка: --pages должно быть >= 1")
+
+    categories = [c.strip() for c in args.categories.split(",") if c.strip()]
+    client = HttpClient(args.proxy)
+
+    print(f"Канал: {args.channel}")
+    channel_id = resolve_channel_id(client, args.channel)
+    print(f"UC-идентификатор: {channel_id}")
+
+    # --- Загрузка списка видео канала ---
+    videos: list[tuple[str, str]] = []
+    next_token = None
+    channel_name = ""
+
+    for page in range(1, args.pages + 1):
+        payload = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20260101.00.15",
+                    "lang": "en",
+                    "territory": "US",
+                }
+            }
+        }
+        if page == 1:
+            payload["browseId"] = channel_id
+            payload["params"] = VIDEOS_TAB_PARAMS
+        else:
+            if not next_token:
+                print("Больше страниц нет, останавливаюсь.")
+                break
+            payload["continuation"] = next_token
+
+        status, data = client.post_json(f"https://{YOUTUBE_HOST}{BROWSE_URL}", payload)
+        if status != 200:
+            raise SystemExit(f"Ошибка: YouTube вернул HTTP {status} при загрузке видео канала")
+        data = json.loads(data.decode("utf-8", "replace"))
+
+        if page == 1:
+            channel_name = (
+                (data.get("metadata") or {}).get("channelMetadataRenderer", {}).get("title") or ""
+            )
+
+        page_vids = page_videos(data)
+        if not page_vids:
+            print("Видео на странице не найдено, останавливаюсь.")
+            break
+
+        # Убираем дубликаты, сохраняя порядок
+        seen = {v[0] for v in videos}
+        for vid, title in page_vids:
+            if vid not in seen:
+                seen.add(vid)
+                videos.append((vid, title))
+
+        if args.max_videos and len(videos) >= args.max_videos:
+            videos = videos[: args.max_videos]
+            break
+
+        next_token = find_next_token(data)
+        print(f"Страница {page}: найдено видео на странице: {len(page_vids)} "
+              f"(всего: {len(videos)})")
+
+    if not videos:
+        raise SystemExit("Ошибка: список видео канала пуст")
+
+    # --- Проверка видео через SponsorBlock ---
+    print(f"\nПроверяю {len(videos)} видео через SponsorBlock...")
+    ad_videos: list[tuple[str, str, list]] = []
+    for i, (vid, title) in enumerate(videos, 1):
+        try:
+            segments = check_sponsor(client, vid, categories)
+        except Exception as e:
+            print(f"[{i}/{len(videos)}] {vid} — ошибка: {e}", flush=True)
+            continue
+        if segments:
+            print(f"[{i}/{len(videos)}] {vid} — реклама найдена ({len(segments)} сегмент(ов))", flush=True)
+            ad_videos.append((vid, title, segments))
+        else:
+            print(f"[{i}/{len(videos)}] {vid} — без рекламы", flush=True)
+        if i < len(videos):
+            time.sleep(args.sleep)
+
+    # --- Сохранение результата ---
+    name = channel_name or channel_id
+    out_dir = Path(args.output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{sanitize_filename(name)}.md"
+
+    lines = [
+        f"# {name} — видео с рекламными блоками",
+        "",
+        f"*Данные: SponsorBlock. Канал: `{channel_id}`. Проверено видео: {len(videos)}.*",
+        "",
+        f"Найдено **{len(ad_videos)}** видео с рекламными сегментами:",
+        "",
+    ]
+    for i, (vid, title, segments) in enumerate(ad_videos, 1):
+        segs = []
+        for seg in segments:
+            if seg.get("segment") and len(seg["segment"]) == 2:
+                segs.append(f"{fmt_time(seg['segment'][0])}–{fmt_time(seg['segment'][1])}")
+        line = f"{i}. https://www.youtube.com/watch?v={vid}"
+        if title:
+            line += f" — {title}"
+        if segs:
+            line += f" (сегменты: {', '.join(segs)})"
+        lines.append(line)
+    lines.append("")
+
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"\nГотово. Результат сохранён в: {out_path}")
+
+
+if __name__ == "__main__":
+    main()
+
