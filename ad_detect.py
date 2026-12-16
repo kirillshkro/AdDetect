@@ -26,9 +26,92 @@ import re
 import socket
 import ssl
 import struct
+import sys
 import time
 import urllib.parse
 from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Кодировка консоли
+# ---------------------------------------------------------------------------
+# Help-текст и сообщения содержат кириллицу. Чтобы frozen-бинарник (PyInstaller)
+# не падал с UnicodeEncodeError на консолях с не-UTF-8 кодировкой (например,
+# cp1252), принудительно выводим UTF-8; на Windows дополнительно переключаем
+# код-страницу консоли в UTF-8 (65001), чтобы кириллица отображалась корректно.
+if sys.platform == "win32":
+    import ctypes
+
+    try:
+        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+    except Exception:
+        pass
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Переводы
+# ---------------------------------------------------------------------------
+# Пользовательский текст (help, сообщения, ошибки) локализуется через файлы
+# translations/<lang>.json. Язык определяется по локали окружения; по умолчанию
+# — русский. Если перевод не найден, используется исходный (русский) текст.
+_SUPPORTED_LANGS = ("ru", "en")
+_DEFAULT_LANG = "ru"
+
+
+def _detect_language() -> str:
+    """Определяет язык по переменным окружения / локали системы."""
+    for var in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        value = os.environ.get(var)
+        if not value:
+            continue
+        code = value.split("_")[0].split(".")[0].split("@")[0].lower()
+        if code in _SUPPORTED_LANGS:
+            return code
+    try:
+        import locale
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            lang = locale.getdefaultlocale()[0]
+        if lang:
+            code = lang.split("_")[0].split(".")[0].split("@")[0].lower()
+            if code in _SUPPORTED_LANGS:
+                return code
+    except Exception:
+        pass
+    return _DEFAULT_LANG
+
+
+def _load_translations() -> dict:
+    """Загружает переводы для обнаруженного языка из translations/<lang>.json."""
+    if getattr(sys, "frozen", False):
+        base = sys._MEIPASS
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    for lang in (_detect_language(), _DEFAULT_LANG):
+        path = os.path.join(base, "translations", f"{lang}.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+    return {}
+
+
+_TRANSLATIONS = _load_translations()
+
+
+def _(text: str) -> str:
+    """Возвращает перевод text из загруженных переводов, иначе сам text."""
+    return _TRANSLATIONS.get(text, text)
+
 
 # ---------------------------------------------------------------------------
 # Настройки
