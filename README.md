@@ -12,3 +12,22 @@ ad_detect.py — определяет видео YouTube-канала, соде�
     python3 ad_detect.py https://www.youtube.com/@YourChannel --videos 3
     python3 ad_detect.py https://www.youtube.com/@YourChannel --videos all
 ```
+
+## Сборка standalone-исполняемого файла
+
+Скрипт использует только стандартную библиотеку Python, поэтому легко упаковывается в единый исполняемый файл (PyInstaller):
+
+```bash
+pip install pyinstaller
+python -m PyInstaller --onefile --name ad_detect --strip ad_detect.py
+```
+
+Исполняемый файл появится в `dist/ad_detect` (для текущей ОС: Linux/macOS/Windows).
+
+Автопостроение: при пуше тега вида `v*` GitHub Actions (`build-release.yml`) собирает
+бинарники для Linux (x86_64), Windows (x86_64) и macOS (arm64) и публикует их
+в GitHub Release:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
