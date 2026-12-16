@@ -16,6 +16,8 @@ jobs:
   linux:
     name: Linux (x86_64)
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,14 +28,18 @@ jobs:
       - run: python -m PyInstaller --onefile --name ad_detect --strip ad_detect.py
       - name: Smoke test
         run: ./dist/ad_detect --help
+      - name: Strip version prefix
+        run: echo "VERSION=${VERSION#v}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: ad_detect-linux-x86_64
+          name: ad_detect-linux-x86_64-${{ env.VERSION }}
           path: dist/ad_detect
 
   windows:
     name: Windows (x86_64)
     runs-on: windows-latest
+    env:
+      VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -44,16 +50,22 @@ jobs:
       - run: python -m PyInstaller --onefile --name ad_detect --strip ad_detect.py
       - name: Smoke test
         run: dist\ad_detect.exe --help
+      - name: Strip version prefix
+        run: echo "VERSION=${VERSION#v}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: ad_detect-windows-x86_64
+          name: ad_detect-windows-x86_64-${{ env.VERSION }}
           path: dist/ad_detect.exe
 
   release:
     name: Publish release
     runs-on: ubuntu-latest
     needs: [linux, windows]
+    env:
+      VERSION: ${{ github.ref_name }}
     steps:
+      - name: Strip version prefix
+        run: echo "VERSION=${VERSION#v}" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           path: release/
@@ -61,8 +73,8 @@ jobs:
         with:
           name: ${{ github.ref_name }}
           files: |
-            release/ad_detect-linux-x86_64/ad_detect
-            release/ad_detect-windows-x86_64/ad_detect.exe
+            release/ad_detect-linux-x86_64-${{ env.VERSION }}/ad_detect
+            release/ad_detect-windows-x86_64-${{ env.VERSION }}/ad_detect.exe
           generate_release_notes: false
           body: |
             Standalone builds for AdDetect (SponsorBlock ad detector).
