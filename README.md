@@ -25,7 +25,7 @@ python -m PyInstaller --onefile --name ad_detect --strip ad_detect.py
 Исполняемый файл появится в `dist/ad_detect` (для текущей ОС: Linux/macOS/Windows).
 
 Автопостроение: при пуше тега вида `v*` GitHub Actions (`build-release.yml`) собирает
-бинарники для Linux (x86_64), Windows (x86_64) и macOS (arm64) и публикует их
+бинарники для Linux (x86_64) и Windows (x86_64) и публикует их
 в GitHub Release:
 
 ```bash

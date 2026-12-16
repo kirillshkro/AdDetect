@@ -1,0 +1,9 @@
+# AdDetect — зависимости проекта
+#
+# Runtime-зависимостей нет: ad_detect.py использует только стандартную
+# библиотеку Python (http.client, urllib.parse, json, ssl и др.).
+#
+# Ниже — зависимости, нужные для сборки standalone-бинарника.
+
+# PyInstaller — упаковка ad_detect.py в единый исполняемый файл
+pyinstaller
