@@ -380,25 +380,25 @@ def resolve_channel_id(client: HttpClient, user_input: str) -> str:
         if m:
             page_url = f"https://{YOUTUBE_HOST}/c/{m.group(1)}"
         else:
-            raise SystemExit(f"Ошибка: не удалось определить канал из {user_input!r}")
+            raise SystemExit(_("Ошибка: не удалось определить канал из {user_input}").format(user_input=repr(user_input)))
 
     status, data = client.get(page_url)
     if status != 200:
-        raise SystemExit(f"Ошибка: не удалось загрузить страницу канала (HTTP {status})")
+        raise SystemExit(_("Ошибка: не удалось загрузить страницу канала (HTTP {status})").format(status=status))
     html = data.decode("utf-8", "replace")
 
     m = re.search(r"var ytInitialData = ({.*?});\s*\n", html, re.S) or re.search(
         r"ytInitialData = ({.*?});", html
     )
     if not m:
-        raise SystemExit("Ошибка: на странице канала нет ytInitialData (возможно, страница заблокирована)")
+        raise SystemExit(_("Ошибка: на странице канала нет ytInitialData (возможно, страница заблокирована)"))
     page_data = json.loads(m.group(1))
     channel_url = (
         (page_data.get("metadata") or {}).get("channelMetadataRenderer", {}).get("channelUrl") or ""
     )
     m = re.search(r"channel/(UC[A-Za-z0-9_-]{22})", channel_url)
     if not m:
-        raise SystemExit("Ошибка: не удалось найти идентификатор канала на странице канала")
+        raise SystemExit(_("Ошибка: не удалось найти идентификатор канала на странице канала"))
     return m.group(1)
 
 
@@ -440,33 +440,35 @@ def sanitize_filename(name: str) -> str:
 # ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(
-        description="Находит видео YouTube-канала, содержащие рекламные блоки (SponsorBlock API)."
+        description=_("Находит видео YouTube-канала, содержащие рекламные блоки (SponsorBlock API).")
     )
-    ap.add_argument("channel", help="идентификатор канала (UC...) или его URL")
+    ap.add_argument("channel", help=_("идентификатор канала (UC...) или его URL"))
     ap.add_argument(
         "-v", "--videos", default="1",
-        help="сколько страниц вкладки «Видео» загружать (целое число) или 'all' — "
-             "все видео канала (по умолчанию 1, ~30 видео)",
+        help=_("сколько страниц вкладки «Видео» загружать (целое число) или 'all' — "
+             "все видео канала (по умолчанию 1, ~30 видео)"),
     )
     ap.add_argument(
         "-n", "--max-videos", type=int, default=None,
-        help="максимальное количество видео для проверки (по умолчанию все загруженные)",
+        help=_("максимальное количество видео для проверки (по умолчанию все загруженные)"),
     )
     ap.add_argument(
         "--sleep", type=float, default=0.2,
-        help="пауза между запросами к SponsorBlock в секундах (по умолчанию 0.2)",
+        help=_("пауза между запросами к SponsorBlock в секундах (по умолчанию 0.2)"),
     )
     ap.add_argument(
         "--proxy", default=DEFAULT_PROXY,
-        help=f"SOCKS5-прокси (по умолчанию {DEFAULT_PROXY} или env SOCKS5_PROXY), 'none' — без прокси",
+        help=_("SOCKS5-прокси (по умолчанию {default_proxy} или env SOCKS5_PROXY), 'none' — без прокси").format(
+            default_proxy=DEFAULT_PROXY
+        ),
     )
     ap.add_argument(
         "-o", "--output", default=".",
-        help="каталог для сохранения результата (по умолчанию текущий каталог)",
+        help=_("каталог для сохранения результата (по умолчанию текущий каталог)"),
     )
     ap.add_argument(
         "--categories", default="sponsor",
-        help="комма-список категорий SponsorBlock для проверки (по умолчанию sponsor — рекламные блоки)",
+        help=_("комма-список категорий SponsorBlock для проверки (по умолчанию sponsor — рекламные блоки)"),
     )
     args = ap.parse_args()
 
@@ -476,16 +478,16 @@ def main():
         try:
             pages = int(args.videos)
         except ValueError:
-            raise SystemExit("Ошибка: --videos должно быть целым числом или 'all'")
+            raise SystemExit(_("Ошибка: --videos должно быть целым числом или 'all'"))
         if pages < 1:
-            raise SystemExit("Ошибка: --videos должно быть >= 1")
+            raise SystemExit(_("Ошибка: --videos должно быть >= 1"))
 
     categories = [c.strip() for c in args.categories.split(",") if c.strip()]
     client = HttpClient(args.proxy)
 
-    print(f"Канал: {args.channel}")
+    print(_("Канал: {channel}").format(channel=args.channel))
     channel_id = resolve_channel_id(client, args.channel)
-    print(f"UC-идентификатор: {channel_id}")
+    print(_("UC-идентификатор: {channel_id}").format(channel_id=channel_id))
 
     # --- Загрузка списка видео канала ---
     videos: list[tuple[str, str]] = []
@@ -511,13 +513,13 @@ def main():
             payload["params"] = VIDEOS_TAB_PARAMS
         else:
             if not next_token:
-                print("Больше страниц нет, останавливаюсь.")
+                print(_("Больше страниц нет, останавливаюсь."))
                 break
             payload["continuation"] = next_token
 
         status, data = client.post_json(f"https://{YOUTUBE_HOST}{BROWSE_URL}", payload)
         if status != 200:
-            raise SystemExit(f"Ошибка: YouTube вернул HTTP {status} при загрузке видео канала")
+            raise SystemExit(_("Ошибка: YouTube вернул HTTP {status} при загрузке видео канала").format(status=status))
         data = json.loads(data.decode("utf-8", "replace"))
 
         if page == 1:
@@ -527,7 +529,7 @@ def main():
 
         page_vids = page_videos(data)
         if not page_vids:
-            print("Видео на странице не найдено, останавливаюсь.")
+            print(_("Видео на странице не найдено, останавливаюсь."))
             break
 
         # Убираем дубликаты, сохраняя порядок
@@ -542,27 +544,28 @@ def main():
             break
 
         next_token = find_next_token(data)
-        print(f"Страница {page}: найдено видео на странице: {len(page_vids)} "
-              f"(всего: {len(videos)})")
+        print(_("Страница {page}: найдено видео на странице: {on_page} (всего: {total})").format(
+            page=page, on_page=len(page_vids), total=len(videos)
+        ))
         page += 1
 
     if not videos:
-        raise SystemExit("Ошибка: список видео канала пуст")
+        raise SystemExit(_("Ошибка: список видео канала пуст"))
 
     # --- Проверка видео через SponsorBlock ---
-    print(f"\nПроверяю {len(videos)} видео через SponsorBlock...")
+    print(_("\nПроверяю {count} видео через SponsorBlock...").format(count=len(videos)))
     ad_videos: list[tuple[str, str, list]] = []
     for i, (vid, title) in enumerate(videos, 1):
         try:
             segments = check_sponsor(client, vid, categories)
         except Exception as e:
-            print(f"[{i}/{len(videos)}] {vid} — ошибка: {e}", flush=True)
+            print(_("[{i}/{count}] {vid} — ошибка: {err}").format(i=i, count=len(videos), vid=vid, err=e), flush=True)
             continue
         if segments:
-            print(f"[{i}/{len(videos)}] {vid} — реклама найдена ({len(segments)} сегмент(ов))", flush=True)
+            print(_("[{i}/{count}] {vid} — реклама найдена ({n} сегмент(ов))").format(i=i, count=len(videos), vid=vid, n=len(segments)), flush=True)
             ad_videos.append((vid, title, segments))
         else:
-            print(f"[{i}/{len(videos)}] {vid} — без рекламы", flush=True)
+            print(_("[{i}/{count}] {vid} — без рекламы").format(i=i, count=len(videos), vid=vid), flush=True)
         if i < len(videos):
             time.sleep(args.sleep)
 
@@ -573,11 +576,13 @@ def main():
     out_path = out_dir / f"{sanitize_filename(name)}.md"
 
     lines = [
-        f"# {name} — видео с рекламными блоками",
+        _("# {name} — видео с рекламными блоками").format(name=name),
         "",
-        f"*Данные: SponsorBlock. Канал: `{channel_id}`. Проверено видео: {len(videos)}.*",
+        _("*Данные: SponsorBlock. Канал: `{channel_id}`. Проверено видео: {count}.*").format(
+            channel_id=channel_id, count=len(videos)
+        ),
         "",
-        f"Найдено **{len(ad_videos)}** видео с рекламными сегментами:",
+        _("Найдено **{n}** видео с рекламными сегментами:").format(n=len(ad_videos)),
         "",
     ]
     for i, (vid, title, segments) in enumerate(ad_videos, 1):
@@ -591,12 +596,12 @@ def main():
         if title:
             line += f" — {title}"
         if segs:
-            line += f" (сегменты: {', '.join(segs)})"
+            line += _(" (сегменты: {segs})").format(segs=", ".join(segs))
         lines.append(line)
     lines.append("")
 
     out_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"\nГотово. Результат сохранён в: {out_path}")
+    print(_("\nГотово. Результат сохранён в: {path}").format(path=out_path))
 
 
 if __name__ == "__main__":
