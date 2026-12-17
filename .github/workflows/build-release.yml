@@ -26,7 +26,7 @@ jobs:
           cache: 'pip'
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
-      - run: python -m PyInstaller --onefile --name ad_detect --strip --add-data "translations:translations" ad_detect.py
+      - run: python -m PyInstaller --onefile --name ad_detect --strip --add-data "translations:translations" --add-data "Features.md:Features.md" ad_detect.py
       - name: Smoke test
         run: ./dist/ad_detect --help
       - name: Strip version prefix
@@ -52,7 +52,7 @@ jobs:
       - run: python -m pip install -r requirements.txt
       # --strip не используется на Windows: стрипинг PE-файлов ломает вшитые
       # runtime-DLL (python312.dll), и frozen-приложение не стартует.
-      - run: python -m PyInstaller --onefile --name ad_detect --add-data "translations;translations" ad_detect.py
+      - run: python -m PyInstaller --onefile --name ad_detect --add-data "translations;translations" --add-data "Features.md;Features.md" ad_detect.py
       - name: Smoke test
         run: dist\ad_detect.exe --help
       - name: Strip version prefix

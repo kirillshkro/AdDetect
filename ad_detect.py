@@ -31,6 +31,9 @@ import time
 import urllib.parse
 from pathlib import Path
 
+__version__ = "1.0.0"
+__author__ = "Kirill Shkrogalev"
+
 # ---------------------------------------------------------------------------
 # Кодировка консоли
 # ---------------------------------------------------------------------------
@@ -438,6 +441,125 @@ def sanitize_filename(name: str) -> str:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+def run_detection(client, channel_input, pages, max_videos, categories, sleep, on_progress=None):
+    """Выполняет полное обнаружение рекламы для канала.
+
+    Аргументы:
+        client — HttpClient.
+        channel_input — UC-идентификатор или URL канала.
+        pages — число страниц вкладки «Видео» (None — все видео канала).
+        max_videos — максимум видео для проверки (None — все загруженные).
+        categories — список категорий SponsorBlock.
+        sleep — пауза между запросами к SponsorBlock в секундах.
+        on_progress — опциональный колбэк для вывода прогресса; если не задан,
+            сообщения пишутся в stdout.
+
+    Возвращает dict с ключами:
+        channel_id — UC-идентификатор канала;
+        channel_name — название канала (может быть пустым);
+        videos — список кортежей (video_id, title);
+        ad_videos — список кортежей (video_id, title, segments);
+        checked — количество проверенных видео.
+    """
+    def report(msg):
+        if on_progress is not None:
+            on_progress(msg)
+        else:
+            print(msg, flush=True)
+
+    channel_id = resolve_channel_id(client, channel_input)
+    report(_("Канал: {channel}").format(channel=channel_input))
+    report(_("UC-идентификатор: {channel_id}").format(channel_id=channel_id))
+
+    # --- Загрузка списка видео канала ---
+    videos: list[tuple[str, str]] = []
+    next_token = None
+    channel_name = ""
+
+    page = 1
+    while True:
+        if pages is not None and page > pages:
+            break
+        payload = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20260101.00.15",
+                    "lang": "en",
+                    "territory": "US",
+                }
+            }
+        }
+        if page == 1:
+            payload["browseId"] = channel_id
+            payload["params"] = VIDEOS_TAB_PARAMS
+        else:
+            if not next_token:
+                report(_("Больше страниц нет, останавливаюсь."))
+                break
+            payload["continuation"] = next_token
+
+        status, data = client.post_json(f"https://{YOUTUBE_HOST}{BROWSE_URL}", payload)
+        if status != 200:
+            raise SystemExit(_("Ошибка: YouTube вернул HTTP {status} при загрузке видео канала").format(status=status))
+        data = json.loads(data.decode("utf-8", "replace"))
+
+        if page == 1:
+            channel_name = (
+                (data.get("metadata") or {}).get("channelMetadataRenderer", {}).get("title") or ""
+            )
+
+        page_vids = page_videos(data)
+        if not page_vids:
+            report(_("Видео на странице не найдено, останавливаюсь."))
+            break
+
+        # Убираем дубликаты, сохраняя порядок
+        seen = {v[0] for v in videos}
+        for vid, title in page_vids:
+            if vid not in seen:
+                seen.add(vid)
+                videos.append((vid, title))
+
+        if max_videos and len(videos) >= max_videos:
+            videos = videos[: max_videos]
+            break
+
+        next_token = find_next_token(data)
+        report(_("Страница {page}: найдено видео на странице: {on_page} (всего: {total})").format(
+            page=page, on_page=len(page_vids), total=len(videos)
+        ))
+        page += 1
+
+    if not videos:
+        raise SystemExit(_("Ошибка: список видео канала пуст"))
+
+    # --- Проверка видео через SponsorBlock ---
+    report(_("\nПроверяю {count} видео через SponsorBlock...").format(count=len(videos)))
+    ad_videos: list[tuple[str, str, list]] = []
+    for i, (vid, title) in enumerate(videos, 1):
+        try:
+            segments = check_sponsor(client, vid, categories)
+        except Exception as e:
+            report(_("[{i}/{count}] {vid} — ошибка: {err}").format(i=i, count=len(videos), vid=vid, err=e))
+            continue
+        if segments:
+            report(_("[{i}/{count}] {vid} — реклама найдена ({n} сегмент(ов))").format(i=i, count=len(videos), vid=vid, n=len(segments)))
+            ad_videos.append((vid, title, segments))
+        else:
+            report(_("[{i}/{count}] {vid} — без рекламы").format(i=i, count=len(videos), vid=vid))
+        if i < len(videos):
+            time.sleep(sleep)
+
+    return {
+        "channel_id": channel_id,
+        "channel_name": channel_name,
+        "videos": videos,
+        "ad_videos": ad_videos,
+        "checked": len(videos),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=_("Находит видео YouTube-канала, содержащие рекламные блоки (SponsorBlock API).")
@@ -485,92 +607,10 @@ def main():
     categories = [c.strip() for c in args.categories.split(",") if c.strip()]
     client = HttpClient(args.proxy)
 
-    print(_("Канал: {channel}").format(channel=args.channel))
-    channel_id = resolve_channel_id(client, args.channel)
-    print(_("UC-идентификатор: {channel_id}").format(channel_id=channel_id))
-
-    # --- Загрузка списка видео канала ---
-    videos: list[tuple[str, str]] = []
-    next_token = None
-    channel_name = ""
-
-    page = 1
-    while True:
-        if pages is not None and page > pages:
-            break
-        payload = {
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20260101.00.15",
-                    "lang": "en",
-                    "territory": "US",
-                }
-            }
-        }
-        if page == 1:
-            payload["browseId"] = channel_id
-            payload["params"] = VIDEOS_TAB_PARAMS
-        else:
-            if not next_token:
-                print(_("Больше страниц нет, останавливаюсь."))
-                break
-            payload["continuation"] = next_token
-
-        status, data = client.post_json(f"https://{YOUTUBE_HOST}{BROWSE_URL}", payload)
-        if status != 200:
-            raise SystemExit(_("Ошибка: YouTube вернул HTTP {status} при загрузке видео канала").format(status=status))
-        data = json.loads(data.decode("utf-8", "replace"))
-
-        if page == 1:
-            channel_name = (
-                (data.get("metadata") or {}).get("channelMetadataRenderer", {}).get("title") or ""
-            )
-
-        page_vids = page_videos(data)
-        if not page_vids:
-            print(_("Видео на странице не найдено, останавливаюсь."))
-            break
-
-        # Убираем дубликаты, сохраняя порядок
-        seen = {v[0] for v in videos}
-        for vid, title in page_vids:
-            if vid not in seen:
-                seen.add(vid)
-                videos.append((vid, title))
-
-        if args.max_videos and len(videos) >= args.max_videos:
-            videos = videos[: args.max_videos]
-            break
-
-        next_token = find_next_token(data)
-        print(_("Страница {page}: найдено видео на странице: {on_page} (всего: {total})").format(
-            page=page, on_page=len(page_vids), total=len(videos)
-        ))
-        page += 1
-
-    if not videos:
-        raise SystemExit(_("Ошибка: список видео канала пуст"))
-
-    # --- Проверка видео через SponsorBlock ---
-    print(_("\nПроверяю {count} видео через SponsorBlock...").format(count=len(videos)))
-    ad_videos: list[tuple[str, str, list]] = []
-    for i, (vid, title) in enumerate(videos, 1):
-        try:
-            segments = check_sponsor(client, vid, categories)
-        except Exception as e:
-            print(_("[{i}/{count}] {vid} — ошибка: {err}").format(i=i, count=len(videos), vid=vid, err=e), flush=True)
-            continue
-        if segments:
-            print(_("[{i}/{count}] {vid} — реклама найдена ({n} сегмент(ов))").format(i=i, count=len(videos), vid=vid, n=len(segments)), flush=True)
-            ad_videos.append((vid, title, segments))
-        else:
-            print(_("[{i}/{count}] {vid} — без рекламы").format(i=i, count=len(videos), vid=vid), flush=True)
-        if i < len(videos):
-            time.sleep(args.sleep)
+    result = run_detection(client, args.channel, pages, args.max_videos, categories, args.sleep)
 
     # --- Сохранение результата ---
-    name = channel_name or channel_id
+    name = result["channel_name"] or result["channel_id"]
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{sanitize_filename(name)}.md"
@@ -579,13 +619,13 @@ def main():
         _("# {name} — видео с рекламными блоками").format(name=name),
         "",
         _("*Данные: SponsorBlock. Канал: `{channel_id}`. Проверено видео: {count}.*").format(
-            channel_id=channel_id, count=len(videos)
+            channel_id=result["channel_id"], count=result["checked"]
         ),
         "",
-        _("Найдено **{n}** видео с рекламными сегментами:").format(n=len(ad_videos)),
+        _("Найдено **{n}** видео с рекламными сегментами:").format(n=len(result["ad_videos"])),
         "",
     ]
-    for i, (vid, title, segments) in enumerate(ad_videos, 1):
+    for i, (vid, title, segments) in enumerate(result["ad_videos"], 1):
         segs = []
         for seg in segments:
             if seg.get("segment") and len(seg["segment"]) == 2:
@@ -605,5 +645,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1:
+        main()
+    else:
+        from gui.app import run
+
+        run()
 
