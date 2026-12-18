@@ -100,7 +100,7 @@ class App:
         self.text_widget.config(yscrollcommand=scrollbar.set)
         self.text_widget.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
-        self.text_widget.tag_config("link", foreground="blue", underline=1)
+        self.text_widget.tag_config("link", foreground="blue", underline=True)
         self.text_widget.bind("<Button-1>", self._on_text_click)
 
         # Строка статуса

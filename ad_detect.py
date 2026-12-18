@@ -30,6 +30,7 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
+from typing import Any
 
 __version__ = "1.0.0"
 __author__ = "Kirill Shkrogalev"
@@ -50,9 +51,10 @@ if sys.platform == "win32":
         pass
 
 for _stream in (sys.stdout, sys.stderr):
-    if hasattr(_stream, "reconfigure"):
+    reconfigure = getattr(_stream, "reconfigure", None)
+    if reconfigure is not None:
         try:
-            _stream.reconfigure(encoding="utf-8")
+            reconfigure(encoding="utf-8")
         except Exception:
             pass
 
@@ -95,7 +97,7 @@ def _detect_language() -> str:
 def _load_translations() -> dict:
     """Загружает переводы для обнаруженного языка из translations/<lang>.json."""
     if getattr(sys, "frozen", False):
-        base = sys._MEIPASS
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     else:
         base = os.path.dirname(os.path.abspath(__file__))
     for lang in (_detect_language(), _DEFAULT_LANG):
@@ -160,6 +162,7 @@ class Socks5Client:
         return data
 
     def connect(self, host: str, port: int) -> socket.socket:
+        """Открывает соединение через SOCKS5-прокси к указанным host/port."""
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         try:
             # Приветствие: SOCKS5, один метод — NO_AUTH
@@ -188,6 +191,7 @@ class Socks5Client:
             raise
 
     def tls_connect(self, host: str, port: int) -> socket.socket:
+        """Устанавливает TLS-соединение поверх SOCKS5-прокси."""
         sock = self.connect(host, port)
         ctx = ssl.create_default_context()
         return ctx.wrap_socket(sock, server_hostname=host)
@@ -197,6 +201,7 @@ class Socks5Client:
 # HTTP-клиент поверх SOCKS5
 # ---------------------------------------------------------------------------
 class HttpClient:
+    """HTTP-клиент поверх SOCKS5-прокси с переписыванием редиректов."""
     def __init__(self, proxy_url: str | None):
         self.proxy = None
         self.timeout = TIMEOUT
@@ -210,7 +215,8 @@ class HttpClient:
         return ssl.create_default_context().wrap_socket(raw, server_hostname=host)
 
     def request(self, method: str, url: str, payload=None, retries: int = 3):
-        """Выполняет HTTP(S)-запрос (с переписыванием редиректов). Возвращает (status, body_bytes)."""
+        """Выполняет HTTP(S)-запрос (с переписыванием редиректов).
+        Возвращает (status, body_bytes)."""
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         if body:
@@ -227,7 +233,7 @@ class HttpClient:
                     time.sleep(1 + attempt)
         raise RuntimeError(f"Не удалось выполнить запрос {url}: {last_err}")
 
-    def _send_once(self, method: str, url: str, body: bytes, headers: dict):
+    def _send_once(self, method: str, url: str, body: bytes | None, headers: dict):
         parsed = urllib.parse.urlparse(url)
         host = parsed.hostname
         port = parsed.port or 443
@@ -236,6 +242,8 @@ class HttpClient:
             path += "?" + parsed.query
         # следим за редиректами (до 5 раз)
         for _ in range(5):
+            if not host:
+                raise RuntimeError(f"Невалидный URL: {url}")
             sock = self._socket_for(host, port)
             conn = http.client.HTTPConnection(host, port=port, timeout=self.timeout)
             conn.sock = sock
@@ -269,9 +277,11 @@ class HttpClient:
         raise RuntimeError(f"Слишком много редиректов для {url}")
 
     def get(self, url: str, retries: int = 3):
+        """Выполняет GET-запрос и возвращает (status, body_bytes)."""
         return self.request("GET", url, None, retries=retries)
 
     def post_json(self, url: str, payload, retries: int = 3):
+        """Выполняет POST-запрос с JSON-телом и возвращает (status, body_bytes)."""
         return self.request("POST", url, payload, retries=retries)
 
 
@@ -383,18 +393,26 @@ def resolve_channel_id(client: HttpClient, user_input: str) -> str:
         if m:
             page_url = f"https://{YOUTUBE_HOST}/c/{m.group(1)}"
         else:
-            raise SystemExit(_("Ошибка: не удалось определить канал из {user_input}").format(user_input=repr(user_input)))
+            raise SystemExit(
+                _("Ошибка: не удалось определить канал из {user_input}").format(
+                    user_input=repr(user_input)
+                )
+            )
 
     status, data = client.get(page_url)
     if status != 200:
-        raise SystemExit(_("Ошибка: не удалось загрузить страницу канала (HTTP {status})").format(status=status))
+        raise SystemExit(
+            _("Ошибка: не удалось загрузить страницу канала (HTTP {status})").format(status=status)
+        )
     html = data.decode("utf-8", "replace")
 
     m = re.search(r"var ytInitialData = ({.*?});\s*\n", html, re.S) or re.search(
         r"ytInitialData = ({.*?});", html
     )
     if not m:
-        raise SystemExit(_("Ошибка: на странице канала нет ytInitialData (возможно, страница заблокирована)"))
+        raise SystemExit(
+            _("Ошибка: на странице канала нет ytInitialData (возможно, страница заблокирована)")
+        )
     page_data = json.loads(m.group(1))
     channel_url = (
         (page_data.get("metadata") or {}).get("channelMetadataRenderer", {}).get("channelUrl") or ""
@@ -426,6 +444,7 @@ def check_sponsor(client: HttpClient, video_id: str, categories: list[str]):
 # Форматирование
 # ---------------------------------------------------------------------------
 def fmt_time(seconds) -> str:
+    """Форматирует количество секунд в формат ЧЧ:ММ:СС."""
     try:
         s = int(seconds)
     except (TypeError, ValueError):
@@ -434,6 +453,7 @@ def fmt_time(seconds) -> str:
 
 
 def sanitize_filename(name: str) -> str:
+    """Убирает из имени файла недопустимые символы."""
     name = re.sub(r'[\\/:*?"<>|\n\r]', "_", name).strip()
     return name or "channel"
 
@@ -480,7 +500,7 @@ def run_detection(client, channel_input, pages, max_videos, categories, sleep, o
     while True:
         if pages is not None and page > pages:
             break
-        payload = {
+        payload: dict[str, Any] = {
             "context": {
                 "client": {
                     "clientName": "WEB",
@@ -501,7 +521,11 @@ def run_detection(client, channel_input, pages, max_videos, categories, sleep, o
 
         status, data = client.post_json(f"https://{YOUTUBE_HOST}{BROWSE_URL}", payload)
         if status != 200:
-            raise SystemExit(_("Ошибка: YouTube вернул HTTP {status} при загрузке видео канала").format(status=status))
+            raise SystemExit(
+                _("Ошибка: YouTube вернул HTTP {status} при загрузке видео канала").format(
+                    status=status
+                )
+            )
         data = json.loads(data.decode("utf-8", "replace"))
 
         if page == 1:
@@ -541,10 +565,18 @@ def run_detection(client, channel_input, pages, max_videos, categories, sleep, o
         try:
             segments = check_sponsor(client, vid, categories)
         except Exception as e:
-            report(_("[{i}/{count}] {vid} — ошибка: {err}").format(i=i, count=len(videos), vid=vid, err=e))
+            report(
+                _("[{i}/{count}] {vid} — ошибка: {err}").format(
+                    i=i, count=len(videos), vid=vid, err=e
+                )
+            )
             continue
         if segments:
-            report(_("[{i}/{count}] {vid} — реклама найдена ({n} сегмент(ов))").format(i=i, count=len(videos), vid=vid, n=len(segments)))
+            report(
+                _("[{i}/{count}] {vid} — реклама найдена ({n} сегмент(ов))").format(
+                    i=i, count=len(videos), vid=vid, n=len(segments)
+                )
+            )
             ad_videos.append((vid, title, segments))
         else:
             report(_("[{i}/{count}] {vid} — без рекламы").format(i=i, count=len(videos), vid=vid))
@@ -561,8 +593,10 @@ def run_detection(client, channel_input, pages, max_videos, categories, sleep, o
 
 
 def main():
+    """Точка входа: парсит аргументы командной строки и запускает обработку."""
     ap = argparse.ArgumentParser(
-        description=_("Находит видео YouTube-канала, содержащие рекламные блоки (SponsorBlock API).")
+        description=_("Находит видео YouTube-канала, содержащие рекламные блоки "
+                      "(SponsorBlock API).")
     )
     ap.add_argument("channel", help=_("идентификатор канала (UC...) или его URL"))
     ap.add_argument(
@@ -580,9 +614,10 @@ def main():
     )
     ap.add_argument(
         "--proxy", default=DEFAULT_PROXY,
-        help=_("SOCKS5-прокси (по умолчанию {default_proxy} или env SOCKS5_PROXY), 'none' — без прокси").format(
-            default_proxy=DEFAULT_PROXY
-        ),
+        help=_(
+            "SOCKS5-прокси (по умолчанию {default_proxy} "
+            "или env SOCKS5_PROXY), 'none' — без прокси"
+        ).format(default_proxy=DEFAULT_PROXY),
     )
     ap.add_argument(
         "-o", "--output", default=".",
@@ -590,7 +625,8 @@ def main():
     )
     ap.add_argument(
         "--categories", default="sponsor",
-        help=_("комма-список категорий SponsorBlock для проверки (по умолчанию sponsor — рекламные блоки)"),
+        help=_("комма-список категорий SponsorBlock для проверки (по умолчанию"
+               "sponsor — рекламные блоки)"),
     )
     args = ap.parse_args()
 
@@ -599,8 +635,8 @@ def main():
     else:
         try:
             pages = int(args.videos)
-        except ValueError:
-            raise SystemExit(_("Ошибка: --videos должно быть целым числом или 'all'"))
+        except ValueError as exc:
+            raise SystemExit(_("Ошибка: --videos должно быть целым числом или 'all'")) from exc
         if pages < 1:
             raise SystemExit(_("Ошибка: --videos должно быть >= 1"))
 
@@ -651,4 +687,3 @@ if __name__ == "__main__":
         from gui.app import run
 
         run()
-

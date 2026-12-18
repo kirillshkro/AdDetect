@@ -30,8 +30,9 @@ def is_valid_channel_input(value: str) -> bool:
 def project_root() -> Path:
     """Возвращает корень проекта (родитель каталога gui)."""
     if getattr(sys, "frozen", False):
-        # pylint: disable=protected-access
-        return Path(sys._MEIPASS)
+        # sys._MEIPASS существует только в frozen-приложении PyInstaller
+        meipass = getattr(sys, "_MEIPASS", "")
+        return Path(meipass)
     return Path(__file__).resolve().parent.parent
 
 
