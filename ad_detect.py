@@ -131,7 +131,7 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 TIMEOUT = 30
-DEFAULT_PROXY = os.environ.get("SOCKS5_PROXY", "socks5://127.0.0.1:20170")
+DEFAULT_PROXY = os.environ.get("SOCKS5_PROXY", "none")
 
 
 # ---------------------------------------------------------------------------
@@ -615,9 +615,9 @@ def main():
     ap.add_argument(
         "--proxy", default=DEFAULT_PROXY,
         help=_(
-            "SOCKS5-прокси (по умолчанию {default_proxy} "
-            "или env SOCKS5_PROXY), 'none' — без прокси"
-        ).format(default_proxy=DEFAULT_PROXY),
+            "SOCKS5-прокси (по умолчанию из env SOCKS5_PROXY, "
+            "иначе без прокси), 'none' — без прокси"
+        ),
     )
     ap.add_argument(
         "-o", "--output", default=".",
