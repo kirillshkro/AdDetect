@@ -27,6 +27,25 @@ def is_valid_channel_input(value: str) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
+def validate_proxy_url(value: str, schemes: tuple[str, ...]) -> str:
+    """Валидирует URL прокси. Возвращает текст ошибки или пустую строку при успехе."""
+    value = value.strip()
+    if not value:
+        return ""
+    if "://" not in value:
+        value = schemes[0] + "://" + value
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme not in schemes:
+        return _("Некорректная схема прокси (ожидалось: {schemes})").format(
+            schemes=", ".join(schemes)
+        )
+    if not parsed.hostname:
+        return _("Не указан хост прокси")
+    if parsed.port is None:
+        return _("Не указан порт прокси")
+    return ""
+
+
 def project_root() -> Path:
     """Возвращает корень проекта (родитель каталога gui)."""
     if getattr(sys, "frozen", False):

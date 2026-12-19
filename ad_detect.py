@@ -29,6 +29,7 @@ import struct
 import sys
 import time
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -140,7 +141,9 @@ DEFAULT_PROXY = os.environ.get("SOCKS5_PROXY", "none")
 class Socks5Client:
     """Минимальный клиент SOCKS5 для пробросов HTTPS-соединений."""
 
-    def __init__(self, proxy_url: str, timeout: float = TIMEOUT):
+    def __init__(self, proxy_url: str | None, timeout: float = TIMEOUT):
+        if proxy_url is None or not _proxy_url_is_set(proxy_url):
+            raise ValueError(f"Неверный адрес SOCKS5-прокси: {proxy_url!r}")
         url = proxy_url.replace("socks5://", "").replace("socks5:", "")
         if "@" in url:
             url = url.split("@", 1)[1]
@@ -198,21 +201,105 @@ class Socks5Client:
 
 
 # ---------------------------------------------------------------------------
-# HTTP-клиент поверх SOCKS5
+# Настройки прокси и клиент HTTP/HTTPS-прокси
+# ---------------------------------------------------------------------------
+@dataclass
+class ProxyConfig:
+    """Настройки прокси: HTTP, HTTPS и SOCKS5 (None — не задано)."""
+    http: str | None = None
+    https: str | None = None
+    socks5: str | None = None
+
+
+def _proxy_url_is_set(value: str | None) -> bool:
+    """Проверяет, задан ли URL прокси (пустая строка или 'none' — не задан)."""
+    return bool(value) and value.strip().lower() != "none"
+
+
+class HttpProxyClient:
+    """Клиент HTTP/HTTPS-прокси (HTTPS — через CONNECT-туннель)."""
+
+    def __init__(self, proxy_url: str | None, timeout: float = TIMEOUT):
+        if proxy_url is None or not _proxy_url_is_set(proxy_url):
+            raise ValueError(f"Неверный адрес HTTP-прокси: {proxy_url!r}")
+        url = re.sub(r"^https?://", "", proxy_url, flags=re.IGNORECASE)
+        if "@" in url:
+            url = url.split("@", 1)[1]
+        host, _, port = url.rpartition(":")
+        if not host or not port:
+            raise ValueError(f"Неверный адрес HTTP-прокси: {proxy_url!r}")
+        self.host = host
+        self.port = int(port)
+        self.timeout = timeout
+
+    def connect(self, _host: str, _port: int) -> socket.socket:
+        """Обычное соединение к прокси (для HTTP-запросов в абсолютной форме)."""
+        return socket.create_connection((self.host, self.port), timeout=self.timeout)
+
+    def tunnel(self, host: str, port: int) -> socket.socket:
+        """CONNECT-туннель к host:port (для HTTPS)."""
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        try:
+            request = (
+                f"CONNECT {host}:{port} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n\r\n"
+            ).encode("utf-8")
+            sock.sendall(request)
+            response = b""
+            while b"\r\n\r\n" not in response:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("Соединение с прокси закрыто")
+                response += chunk
+            first_line = response.split(b"\r\n", 1)[0].decode("utf-8", errors="replace")
+            if not first_line.startswith("HTTP/1.1 200"):
+                raise ConnectionError(f"Ошибка соединения с прокси: {first_line}")
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
+    def tls_connect(self, host: str, port: int) -> socket.socket:
+        """Устанавливает TLS-соединение поверх CONNECT-туннеля."""
+        sock = self.tunnel(host, port)
+        ctx = ssl.create_default_context()
+        return ctx.wrap_socket(sock, server_hostname=host)
+
+
+# ---------------------------------------------------------------------------
+# HTTP-клиент с поддержкой прокси
 # ---------------------------------------------------------------------------
 class HttpClient:
-    """HTTP-клиент поверх SOCKS5-прокси с переписыванием редиректов."""
-    def __init__(self, proxy_url: str | None):
-        self.proxy = None
-        self.timeout = TIMEOUT
-        if proxy_url and proxy_url.lower() != "none":
-            self.proxy = Socks5Client(proxy_url)
+    """HTTP-клиент с поддержкой HTTP/HTTPS- и SOCKS5-прокси и переписыванием редиректов."""
 
-    def _socket_for(self, host: str, port: int) -> socket.socket:
-        if self.proxy:
-            return self.proxy.tls_connect(host, port)
+    def __init__(self, proxy: ProxyConfig | str | None):
+        if isinstance(proxy, str) or proxy is None:
+            cfg = ProxyConfig(socks5=proxy)
+        else:
+            cfg = proxy
+        self.timeout = TIMEOUT
+        self._http_client = HttpProxyClient(cfg.http) if _proxy_url_is_set(cfg.http) else None
+        self._https_client = HttpProxyClient(cfg.https) if _proxy_url_is_set(cfg.https) else None
+        self._socks5_client = Socks5Client(cfg.socks5) if _proxy_url_is_set(cfg.socks5) else None
+
+    def _proxy_for(self, scheme: str):
+        """Возвращает клиент прокси для схемы запроса (или None)."""
+        if scheme == "http":
+            return self._http_client or self._socks5_client
+        if scheme == "https":
+            return self._https_client or self._socks5_client
+        return self._socks5_client
+
+    def _socket_for(self, host: str, port: int, scheme: str) -> socket.socket:
+        proxy = self._proxy_for(scheme)
+        if proxy is not None:
+            if scheme == "https":
+                return proxy.tls_connect(host, port)
+            return proxy.connect(host, port)
         raw = socket.create_connection((host, port), timeout=self.timeout)
-        return ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+        if scheme == "https":
+            return ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+        return raw
 
     def request(self, method: str, url: str, payload=None, retries: int = 3):
         """Выполняет HTTP(S)-запрос (с переписыванием редиректов).
@@ -233,10 +320,12 @@ class HttpClient:
                     time.sleep(1 + attempt)
         raise RuntimeError(f"Не удалось выполнить запрос {url}: {last_err}")
 
+    # pylint: disable=too-many-locals
     def _send_once(self, method: str, url: str, body: bytes | None, headers: dict):
         parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme
         host = parsed.hostname
-        port = parsed.port or 443
+        port = parsed.port or (443 if scheme == "https" else 80)
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
@@ -244,10 +333,16 @@ class HttpClient:
         for _ in range(5):
             if not host:
                 raise RuntimeError(f"Невалидный URL: {url}")
-            sock = self._socket_for(host, port)
+            proxy = self._proxy_for(scheme)
+            # HTTP-запрос через HTTP-прокси: абсолютный URL в пути
+            if proxy is not None and proxy is not self._socks5_client and scheme == "http":
+                request_path = f"{scheme}://{host}:{port}{path}"
+            else:
+                request_path = path
+            sock = self._socket_for(host, port, scheme)
             conn = http.client.HTTPConnection(host, port=port, timeout=self.timeout)
             conn.sock = sock
-            conn.request(method, path, body=body, headers=dict(headers))
+            conn.request(method, request_path, body=body, headers=dict(headers))
             resp = conn.getresponse()
             data = resp.read()
             conn.close()
@@ -269,8 +364,9 @@ class HttpClient:
                     k: v for k, v in headers.items() if k not in ("Content-Type", "Content-Length")
                 }
             parsed = urllib.parse.urlparse(url)
+            scheme = parsed.scheme
             host = parsed.hostname
-            port = parsed.port or 443
+            port = parsed.port or (443 if scheme == "https" else 80)
             path = parsed.path or "/"
             if parsed.query:
                 path += "?" + parsed.query
