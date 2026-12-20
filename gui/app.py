@@ -15,7 +15,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import ad_detect
-from ad_detect import DEFAULT_PROXY, HttpClient, ProxyConfig, run_detection, _
+from ad_detect import DEFAULT_PROXY, HttpClient, ProxyConfig, _
+from gui.logic import run_detection
 from gui.utils import (
     build_date,
     find_help_file,
