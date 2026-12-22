@@ -3,5 +3,4 @@ dist/
 build/
 *.spec
 __pycache__/
-Features.md
 SPECIFICATION.md
