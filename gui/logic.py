@@ -180,7 +180,10 @@ def check_sponsor(client: HttpClient, video_id: str, categories: list[str]):
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def run_detection(client, channel_input, pages, max_videos, categories, sleep, on_progress=None):
+def run_detection(
+    client, channel_input, pages, max_videos, categories, sleep,
+    on_progress=None, on_find=None,
+):
     """Выполняет полное обнаружение рекламы для канала.
 
     Аргументы:
@@ -192,6 +195,8 @@ def run_detection(client, channel_input, pages, max_videos, categories, sleep, o
         sleep — пауза между запросами к SponsorBlock в секундах.
         on_progress — опциональный колбэк для вывода прогресса; если не задан,
             сообщения пишутся в stdout.
+        on_find — опциональный колбэк, вызываемый при обнаружении видео с рекламой;
+            передаются (video_id, title). Если не задан, событие игнорируется.
 
     Возвращает dict с ключами:
         channel_id — UC-идентификатор канала;
@@ -296,6 +301,8 @@ def run_detection(client, channel_input, pages, max_videos, categories, sleep, o
                     i=i, count=len(videos), vid=vid, n=len(segments)
                 )
             )
+            if on_find is not None:
+                on_find(vid, title)
             ad_videos.append((vid, title, segments))
         else:
             report(_("[{i}/{count}] {vid} — без рекламы").format(i=i, count=len(videos), vid=vid))

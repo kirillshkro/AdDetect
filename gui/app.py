@@ -157,6 +157,7 @@ class App:
             result = run_detection(
                 client, channel, pages, max_videos, categories, sleep,
                 on_progress=lambda msg: self._queue.put(("status", msg)),
+                on_find=lambda vid, title: self._queue.put(("find", (vid, title))),
             )
             self._queue.put(("result", result))
         except SystemExit as e:
@@ -171,6 +172,8 @@ class App:
                 kind, payload = self._queue.get_nowait()
                 if kind == "status":
                     self._set_status(payload.strip())
+                elif kind == "find":
+                    self._append_found_video(payload)
                 elif kind == "result":
                     self._show_result(payload)
                 elif kind == "error":
@@ -205,6 +208,22 @@ class App:
             self._link_ranges.append(
                 (index_to_tuple(start), index_to_tuple(end), match.group(0))
             )
+
+    def _append_line(self, text: str) -> None:
+        """Добавляет строку в текстовое поле, отмечает ссылки и прокручивает к концу."""
+        self.text_widget.config(state="normal")
+        self.text_widget.insert("end", text + "\n")
+        self._mark_links()
+        self.text_widget.config(state="disabled")
+        self.text_widget.see("end")
+
+    def _append_found_video(self, payload: tuple[str, str]) -> None:
+        """Выводит в текстовое поле ссылку на найденное видео с рекламой."""
+        vid, title = payload
+        line = f"https://www.youtube.com/watch?v={vid}"
+        if title:
+            line += f" — {title}"
+        self._append_line(line)
 
     def _on_text_click(self, event):
         try:
@@ -304,9 +323,8 @@ class App:
 
     def _on_exit(self):
         if self._dirty:
-            if not messagebox.askyesno(_("Выход"), _("Вывод не сохранён. Сохранить результат?")):
-                return
-            self._on_save_as()
+            if messagebox.askyesno(_("Выход"), _("Вывод не сохранён. Сохранить результат?")):
+                self._on_save_as()
         self.root.destroy()
 
     # ------------------------------------------------------------------
