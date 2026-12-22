@@ -15,7 +15,8 @@ import re
 import sys
 from pathlib import Path
 
-from http_client import HttpClient, ProxyConfig
+from config import load_config, ProgramConfig
+from http_client import HttpClient, ProxyConfig, _proxy_url_is_set
 
 __all__ = [
     "BROWSE_URL",
@@ -147,6 +148,45 @@ def sanitize_filename(name: str) -> str:
 
 
 
+def resolve_cli_config(args: argparse.Namespace) -> ProgramConfig:
+    """Применяет аргументы командной строки к настройкам из файла конфигурации.
+
+    Приоритет: аргумент командной строки > файл конфигурации > переменная окружения.
+    """
+    config = load_config()
+    if args.videos is not None:
+        if args.videos == "all":
+            config.pages = None
+        else:
+            try:
+                config.pages = int(args.videos)
+            except ValueError as exc:
+                raise SystemExit(
+                    _("Ошибка: --videos должно быть целым числом или 'all'")
+                ) from exc
+            if config.pages < 1:
+                raise SystemExit(_("Ошибка: --videos должно быть >= 1"))
+    if args.max_videos is not None:
+        config.max_videos = args.max_videos
+    if args.sleep is not None:
+        config.sleep = args.sleep
+    if args.proxy is not None:
+        config.socks5 = args.proxy
+    if args.categories is not None:
+        config.categories = [c.strip() for c in args.categories.split(",") if c.strip()]
+    # Фолбэк на env для прокси, если он не задан ни в CLI, ни в конфиге
+    any_proxy = (
+        _proxy_url_is_set(config.http)
+        or _proxy_url_is_set(config.https)
+        or _proxy_url_is_set(config.socks5)
+    )
+    if args.proxy is None and not any_proxy:
+        env = DEFAULT_PROXY
+        if _proxy_url_is_set(env):
+            config.socks5 = env
+    return config
+
+
 def main():
     """Точка входа: парсит аргументы командной строки и запускает обработку."""
     from gui.logic import run_detection
@@ -157,7 +197,7 @@ def main():
     )
     ap.add_argument("channel", help=_("идентификатор канала (UC...) или его URL"))
     ap.add_argument(
-        "-v", "--videos", default="1",
+        "-v", "--videos", default=None,
         help=_("сколько страниц вкладки «Видео» загружать (целое число) или 'all' — "
              "все видео канала (по умолчанию 1, ~30 видео)"),
     )
@@ -166,14 +206,14 @@ def main():
         help=_("максимальное количество видео для проверки (по умолчанию все загруженные)"),
     )
     ap.add_argument(
-        "--sleep", type=float, default=0.2,
+        "--sleep", type=float, default=None,
         help=_("пауза между запросами к SponsorBlock в секундах (по умолчанию 0.2)"),
     )
     ap.add_argument(
-        "--proxy", default=DEFAULT_PROXY,
+        "--proxy", default=None,
         help=_(
-            "SOCKS5-прокси (по умолчанию из env SOCKS5_PROXY, "
-            "иначе без прокси), 'none' — без прокси"
+            "SOCKS5-прокси (по умолчанию из файла конфигурации или env "
+            "SOCKS5_PROXY, иначе без прокси), 'none' — без прокси"
         ),
     )
     ap.add_argument(
@@ -181,26 +221,18 @@ def main():
         help=_("каталог для сохранения результата (по умолчанию текущий каталог)"),
     )
     ap.add_argument(
-        "--categories", default="sponsor",
+        "--categories", default=None,
         help=_("комма-список категорий SponsorBlock для проверки (по умолчанию"
                "sponsor — рекламные блоки)"),
     )
     args = ap.parse_args()
 
-    if args.videos == "all":
-        pages = None  # все видео канала
-    else:
-        try:
-            pages = int(args.videos)
-        except ValueError as exc:
-            raise SystemExit(_("Ошибка: --videos должно быть целым числом или 'all'")) from exc
-        if pages < 1:
-            raise SystemExit(_("Ошибка: --videos должно быть >= 1"))
-
-    categories = [c.strip() for c in args.categories.split(",") if c.strip()]
-    client = HttpClient(args.proxy)
-
-    result = run_detection(client, args.channel, pages, args.max_videos, categories, args.sleep)
+    # --- Настройки: файл конфигурации + аргументы командной строки ---
+    config = resolve_cli_config(args)
+    client = HttpClient(config.to_proxy_config())
+    result = run_detection(
+        client, args.channel, config.pages, config.max_videos, config.categories, config.sleep
+    )
 
     # --- Сохранение результата ---
     name = result["channel_name"] or result["channel_id"]

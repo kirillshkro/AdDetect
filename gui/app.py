@@ -16,6 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import ad_detect
 from ad_detect import DEFAULT_PROXY, HttpClient, ProxyConfig, _
+from config import load_config, ProgramConfig, save_config
 from gui.logic import run_detection
 from gui.utils import (
     build_date,
@@ -41,10 +42,17 @@ class App:
         self._running = False
         self._dirty = False
         self._link_ranges = []
-        socks5 = DEFAULT_PROXY
-        if socks5 is not None and socks5.lower() == "none":
-            socks5 = None
-        self._proxy_config = ProxyConfig(socks5=socks5)
+        self._program_config: ProgramConfig = load_config()
+        if not (
+            self._program_config.http
+            or self._program_config.https
+            or self._program_config.socks5
+        ):
+            # Прокси не задан в файле конфигурации — используем переменную окружения
+            env = DEFAULT_PROXY
+            if env and env.lower() != "none":
+                self._program_config.socks5 = env
+        self._proxy_config = self._program_config.to_proxy_config()
 
         self.root.title("AdDetect")
         self.root.geometry("920x620")
@@ -137,10 +145,10 @@ class App:
         self.run_btn.config(state="disabled")
         self._set_status(_("Выполняется..."))
 
-        pages = 1
-        max_videos = None
-        categories = ["sponsor"]
-        sleep = 0.2
+        pages = self._program_config.pages
+        max_videos = self._program_config.max_videos
+        categories = self._program_config.categories
+        sleep = self._program_config.sleep
         proxy = self._proxy_config
 
         thread = threading.Thread(
@@ -250,7 +258,18 @@ class App:
 
     def _apply_proxy_config(self, config: ProxyConfig):
         self._proxy_config = config
+        self._program_config.http = config.http or ""
+        self._program_config.https = config.https or ""
+        self._program_config.socks5 = config.socks5 or ""
         self._set_status(_("Настройки прокси применены"))
+        self._save_program_config()
+
+    def _save_program_config(self) -> None:
+        """Сохраняет текущие настройки программы в файл конфигурации (INI)."""
+        try:
+            save_config(self._program_config)
+        except OSError as e:
+            self._set_status(_("Не удалось сохранить настройки: {err}").format(err=e))
 
     # ------------------------------------------------------------------
     # Файлы
