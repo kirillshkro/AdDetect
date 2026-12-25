@@ -6,26 +6,23 @@ ad_detect.run_detection.
 """
 
 import queue
-import re
 import threading
-import webbrowser
-from pathlib import Path
+from typing import Any
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 
 import ad_detect
 from ad_detect import DEFAULT_PROXY, HttpClient, ProxyConfig, _
 from config import load_config, ProgramConfig, save_config
+from gui.dialogs import _DetectionSettingsDialog, _ProxySettingsDialog
 from gui.logic import run_detection
+from gui.result import _ResultDisplay
 from gui.utils import (
     build_date,
     find_help_file,
     format_result,
     is_valid_channel_input,
-    index_to_tuple,
-    offset_to_index,
-    validate_proxy_url,
 )
 
 
@@ -33,7 +30,7 @@ from gui.utils import (
 # Окно
 # ---------------------------------------------------------------------------
 # pylint: disable=too-many-instance-attributes,too-few-public-methods
-class App:
+class App(_ResultDisplay):
     """Графический интерфейс AdDetect."""
 
     def __init__(self, root: tk.Tk):
@@ -82,6 +79,7 @@ class App:
 
         settings_menu = tk.Menu(menubar, tearoff=0)
         settings_menu.add_command(label=_("Прокси"), command=self._on_proxy_settings)
+        settings_menu.add_command(label=_("Обнаружение"), command=self._on_detection_settings)
         menubar.add_cascade(label=_("Настройки"), menu=settings_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
@@ -197,53 +195,6 @@ class App:
         self._dirty = True
         self._set_status(_("Готово"))
 
-    def _set_text(self, text: str):
-        self.text_widget.config(state="normal")
-        self.text_widget.delete("1.0", "end")
-        self.text_widget.insert("1.0", text)
-        self._mark_links()
-        self.text_widget.config(state="disabled")
-
-    def _mark_links(self):
-        """Отмечает URL в текстовом поле тегом 'link' (кликабельные)."""
-        self._link_ranges = []
-        text = self.text_widget.get("1.0", "end-1c")
-        lines = text.split("\n")
-        for match in re.finditer(r"https?://[^\s]+", text):
-            start = offset_to_index(match.start(), lines)
-            end = offset_to_index(match.end(), lines)
-            self.text_widget.tag_add("link", start, end)
-            self._link_ranges.append(
-                (index_to_tuple(start), index_to_tuple(end), match.group(0))
-            )
-
-    def _append_line(self, text: str) -> None:
-        """Добавляет строку в текстовое поле, отмечает ссылки и прокручивает к концу."""
-        self.text_widget.config(state="normal")
-        self.text_widget.insert("end", text + "\n")
-        self._mark_links()
-        self.text_widget.config(state="disabled")
-        self.text_widget.see("end")
-
-    def _append_found_video(self, payload: tuple[str, str]) -> None:
-        """Выводит в текстовое поле ссылку на найденное видео с рекламой."""
-        vid, title = payload
-        line = f"https://www.youtube.com/watch?v={vid}"
-        if title:
-            line += f" — {title}"
-        self._append_line(line)
-
-    def _on_text_click(self, event):
-        try:
-            index = self.text_widget.index(f"@{event.x}:{event.y}")
-        except tk.TclError:
-            return
-        pos = index_to_tuple(index)
-        for start, end, url in self._link_ranges:
-            if start <= pos < end:
-                webbrowser.open(url)
-                return
-
     def _on_error(self, message):
         self._running = False
         self.run_btn.config(state="normal")
@@ -264,49 +215,23 @@ class App:
         self._set_status(_("Настройки прокси применены"))
         self._save_program_config()
 
+    def _on_detection_settings(self):
+        _DetectionSettingsDialog(self.root, self._program_config, self._apply_detection_config)
+
+    def _apply_detection_config(self, values: dict[str, Any]):
+        self._program_config.pages = values["pages"]
+        self._program_config.max_videos = values["max_videos"]
+        self._program_config.categories = values["categories"]
+        self._program_config.sleep = values["sleep"]
+        self._set_status(_("Настройки обнаружения применены"))
+        self._save_program_config()
+
     def _save_program_config(self) -> None:
         """Сохраняет текущие настройки программы в файл конфигурации (INI)."""
         try:
             save_config(self._program_config)
         except OSError as e:
             self._set_status(_("Не удалось сохранить настройки: {err}").format(err=e))
-
-    # ------------------------------------------------------------------
-    # Файлы
-    # ------------------------------------------------------------------
-    def _on_open(self):
-        path = filedialog.askopenfilename(
-            parent=self.root,
-            title=_("Открыть"),
-            filetypes=[("Markdown files", "*.md"), ("All files", "*.*")],
-        )
-        if not path:
-            return
-        try:
-            content = Path(path).read_text(encoding="utf-8")
-        except OSError as e:
-            messagebox.showerror(_("Ошибка"), f"Не удалось открыть файл: {e}")
-            return
-        self._set_text(content)
-        self._dirty = False
-
-    def _on_save_as(self):
-        path = filedialog.asksaveasfilename(
-            parent=self.root,
-            title=_("Сохранить как"),
-            defaultextension=".md",
-            filetypes=[("Markdown files", "*.md"), ("All files", "*.*")],
-        )
-        if not path:
-            return
-        content = self.text_widget.get("1.0", "end").rstrip("\n")
-        try:
-            Path(path).write_text(content, encoding="utf-8")
-        except OSError as e:
-            messagebox.showerror(_("Ошибка"), f"Не удалось сохранить файл: {e}")
-            return
-        self._dirty = False
-        self._set_status(_("Сохранено: {path}").format(path=path))
 
     # ------------------------------------------------------------------
     # Справка и выход
@@ -351,96 +276,6 @@ class App:
     # ------------------------------------------------------------------
     def _set_status(self, text: str):
         self.status_var.set(text)
-
-
-class _ProxySettingsDialog:
-    """Диалог настроек прокси (HTTP, HTTPS, SOCKS5)."""
-
-    _SCHEMES = {
-        "http": ("http", "https"),
-        "https": ("http", "https"),
-        "socks5": ("socks5", "socks4"),
-    }
-
-    def __init__(self, parent: tk.Tk, config: ProxyConfig, on_apply):
-        self.root = tk.Toplevel(parent)
-        self.root.title(_("Настройки"))
-        self.root.geometry("460x250")
-        self.root.resizable(False, False)
-        self.root.transient(parent)
-        self.root.grab_set()
-        self.root.protocol("WM_DELETE_WINDOW", self._on_cancel)
-        self.on_apply = on_apply
-        self._entries: dict[str, ttk.Entry] = {}
-        self._errors: dict[str, tk.StringVar] = {}
-        self._build(config)
-
-    def _build(self, config: ProxyConfig):
-        frame = ttk.Frame(self.root, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        fields = [
-            ("http", _("HTTP-прокси"), config.http or ""),
-            ("https", _("HTTPS-прокси"), config.https or ""),
-            ("socks5", _("SOCKS5-прокси"), config.socks5 or ""),
-        ]
-        for key, label, value in fields:
-            row = ttk.Frame(frame)
-            row.pack(fill="x", pady=4)
-            ttk.Label(row, text=label, width=16).pack(side="left")
-            entry = ttk.Entry(row, width=32)
-            entry.insert(0, value)
-            entry.pack(side="left", fill="x", expand=True, padx=6)
-            self._entries[key] = entry
-            error_var = tk.StringVar(value="")
-            self._errors[key] = error_var
-            ttk.Label(row, textvariable=error_var, foreground="red", anchor="w").pack(
-                side="right", padx=6
-            )
-            entry.bind("<KeyRelease>", lambda e, k=key: self._validate(k))
-            self._validate(key)
-
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=(12, 0))
-        ttk.Button(buttons, text=_("Отмена"), command=self._on_cancel).pack(
-            side="left", padx=4
-        )
-        ttk.Button(buttons, text=_("Применить"), command=self._on_apply).pack(
-            side="left", padx=4
-        )
-        ttk.Button(buttons, text=_("Ок"), command=self._on_ok).pack(side="right", padx=4)
-
-    def _validate(self, key: str) -> bool:
-        value = self._entries[key].get().strip()
-        error = validate_proxy_url(value, self._SCHEMES[key])
-        self._errors[key].set(error)
-        self._entries[key].configure(
-            background="red" if error else "",
-            foreground="white" if error else "",
-        )
-        return not error
-
-    def _validate_all(self) -> bool:
-        return all(self._validate(key) for key in ("http", "https", "socks5"))
-
-    def _config(self) -> ProxyConfig:
-        def _get(key: str) -> str | None:
-            return self._entries[key].get().strip() or None
-        return ProxyConfig(
-            http=_get("http"), https=_get("https"), socks5=_get("socks5")
-        )
-
-    def _on_ok(self):
-        if self._validate_all():
-            self.on_apply(self._config())
-            self.root.destroy()
-
-    def _on_apply(self):
-        if self._validate_all():
-            self.on_apply(self._config())
-
-    def _on_cancel(self):
-        self.root.destroy()
 
 
 def run():
